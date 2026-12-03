@@ -19,8 +19,17 @@ async function executeRun(context,run){
     const origin=new URL(context.request.url).origin,req=new Request(origin+'/api/thrash',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const res=await runThrash({request:req,env}),report=await res.json();if(!res.ok)throw new Error(report?.error||('Thrash runner returned HTTP '+res.status));
     report.control_run_id=run.id;report.control_target_id=run.target_id;
-    let comparison=null;if(run.baseline_run_id){const baseline=await getControlReport(env,run.baseline_run_id);if(baseline)comparison=compareReports(baseline,report);}
-    const gate=evaluateGate(report,comparison,target.record.gate_policy,profile);
+    let comparison=null;
+    if(run.baseline_run_id){
+      const baseline=await getControlReport(env,run.baseline_run_id).catch(()=>null);
+      const tests=baseline?.tests;
+      if(Array.isArray(tests)&&tests.length>0&&tests.every(test=>
+        typeof test?.id==='string'&&test.id.trim()&&['pass','warn','fail'].includes(test.status)
+      )){
+        comparison=compareReports(baseline,report);
+      }
+    }
+    const gate=evaluateGate(report,comparison,target.record.gate_policy,profile,run.baseline_run_id);
     await putJson(env,reportKey(run.id),report);
     run.status='complete';run.completed_at=new Date().toISOString();run.report_available=true;run.summary={score:report.score,boundary:report.boundary,coverage:report.coverage?.score??null,passed:report.passed,warnings:report.warnings,failed:report.failed,mesh_gate:report.mesh?.gate||null};run.gate=gate;run.comparison=comparison;run.replay_seed=report.mutation?.seed||run.replay_seed||null;
     await putJson(env,runKey(run.id),run);
