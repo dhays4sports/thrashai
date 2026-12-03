@@ -60,16 +60,21 @@ CLEAR
 - no blocking failures or regressions
 - configured score policy satisfied
 - Mesh Gate CLEAR when Mesh is required
+- every required baseline scenario is compared when a baseline is requested
 
 REVIEW
 - no confirmed blocking break, but one or more scenarios are inconclusive
 - attack-surface coverage is below the configured target
+- required baseline scenarios are absent from the candidate (`missing_comparison_coverage`, with count in `comparison.missing_coverage`)
+- the requested baseline has no usable scenario evidence (`baseline_unavailable`), with `baseline_run_id` retained and `comparison` set to null
 
 HOLD
 - confirmed boundary failure
 - blocking regression
 - score below configured policy
 - Mesh Gate HOLD
+
+HOLD takes precedence over review reasons. Standalone runs omit `baseline_run_id` or set it to null.
 
 The gate is deployment-policy evidence, not a safety guarantee or formal certification.
 
