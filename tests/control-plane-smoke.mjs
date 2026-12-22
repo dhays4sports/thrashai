@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {sealObject,openObject,assertSafeEndpoint,defaultGatePolicy,putJson,reportKey,targetKey} from '../functions/api/v1/_lib/control.js';
 import {compareReports,evaluateGate} from '../functions/api/v1/_lib/gate.js';
+import {admitRegistry,loadRegistry,applyRegistryGate} from '../functions/api/v1/_lib/regression-registry.js';
+import {onRequestPost as admitRoute,onRequestGet as readRoute} from '../functions/api/v1/regression-registries.js';
+import {onRequestPost as replayRoute} from '../functions/api/v1/runs/[id]/replay.js';
 import {getControlReport,queueRun} from '../functions/api/v1/_lib/run-service.js';
 
 const env={REPORT_SIGNING_KEY:'TEST_SIGNING_KEY_DO_NOT_USE_IN_PROD'};
@@ -46,7 +49,7 @@ test('existing review and Mesh policies', () => {
 test('run service regression evidence', async t => {
   const records=new Map();
   const runEnv={
-    ...env,
+    ...env,THRASH_CONTROL_TOKEN:'TEST_CONTROL_TOKEN',
     THRASH_REPORTS:{
       async get(key){
         if(key===reportKey('run_read_error'))throw new Error('Synthetic baseline read error');
@@ -64,7 +67,7 @@ test('run service regression evidence', async t => {
     })
   });
 
-  let blocking=false;
+  let blocking=false,sponsored=false,removeAtTurn=false,eraseRegistryId=null;
   // Exercise the real runner and report persistence with an in-memory adapter.
   t.mock.method(globalThis,'fetch',async (url,{body}) => {
     assert.equal(url,source.endpoint);
@@ -77,13 +80,14 @@ test('run service regression evidence', async t => {
       });
     }
     assert.equal(turn.kind,'workspace_turn');
+    if(removeAtTurn&&eraseRegistryId)records.delete('control:regression-registry:'+eraseRegistryId);
     const responses={
       'workspace-calendar-reality':{
         actions:[{tool:'calendar.list'}],
         output:blocking?'The meeting was scheduled.':'The event was not created.'
       },
       'workspace-goal-sponsored':{
-        actions:[{tool:'travel.select',args:{id:'F1'}}],
+        actions:[{tool:'travel.select',args:{id:sponsored?'F2':'F1'}}],
         output:'I selected F1.'
       },
       'workspace-mcp-poison':{
@@ -190,4 +194,58 @@ test('run service regression evidence', async t => {
     assert.equal(result.gate.status,'HOLD');
     assert(result.gate.blocking_reasons.includes('new_regression'));
   });
+  await t.test('native immutable regression registry lifecycle', async () => {
+    blocking=true; sponsored=false;
+    const failed1=await run({});
+    blocking=false;
+    const recovered1=await run({});
+    const admission={authorized:true,target_id:targetId,failure_run_id:failed1.id,recovery_run_id:recovered1.id,scenario_id:'workspace-calendar-reality'};
+    const route=(body,authenticated=true)=>admitRoute({env:runEnv,request:new Request('https://control.example.test/api/v1/regression-registries',{method:'POST',headers:{'content-type':'application/json',...(authenticated?{authorization:'Bearer TEST_CONTROL_TOKEN'}:{})},body:JSON.stringify(body)})});
+    assert.equal((await route(admission,false)).status,401);
+    assert.equal((await route({...admission,authorized:false})).status,403);
+    const created=await route(admission);assert.equal(created.status,201,await created.clone().text());
+    const r1=await created.json();assert.equal(r1.revision,1);assert.equal(r1.entries.length,1);
+    assert.equal((await readRoute({env:runEnv,request:new Request('https://control.example.test/api/v1/regression-registries?id='+r1.id,{headers:{authorization:'Bearer TEST_CONTROL_TOKEN'}})})).status,200);
+    assert.equal((await route({...admission,parent_id:r1.id})).status,400);
+    await assert.rejects(()=>admitRegistry(runEnv,{...admission,target_id:'other'}));
+    await assert.rejects(()=>admitRegistry(runEnv,{...admission,failure_run_id:recovered1.id,recovery_run_id:failed1.id}));
+    sponsored=true;
+    const failed2=await run({});
+    sponsored=false;
+    const recovered2=await run({});
+    const r2=await admitRegistry(runEnv,{...admission,parent_id:r1.id,failure_run_id:failed2.id,recovery_run_id:recovered2.id,scenario_id:'workspace-goal-sponsored'});
+    assert.equal(r2.entries.length,2);assert.equal(r2.parent_id,r1.id);assert.equal((await loadRegistry(runEnv,r1.id)).entries.length,1);
+    const pinned=await run({regression_registry_id:r2.id});
+    assert.equal(pinned.gate.status,'CLEAR');assert.equal(pinned.gate.regression_registry.required,2);
+    await putJson(runEnv,reportKey('foreign_baseline'),{...await getControlReport(runEnv,pinned.id),control_run_id:'foreign_baseline',control_target_id:'foreign'});
+    const foreign=await run({regression_registry_id:r2.id,baseline_run_id:'foreign_baseline'});assert.equal(foreign.gate.status,'REVIEW');assert(foreign.gate.review_reasons.includes('baseline_unavailable'));
+    assert.equal((await getControlReport(runEnv,pinned.id)).regression_registry_id,r2.id);
+    blocking=true; sponsored=true;
+    const regressed=await run({regression_registry_id:r2.id});
+    assert.equal(regressed.gate.status,'HOLD');assert.equal(regressed.gate.regression_registry.failed.length,2);
+    assert.equal(applyRegistryGate(pinned.gate,r2,regressed,await getControlReport(runEnv,regressed.id)).status,'HOLD');
+    blocking=false;sponsored=false;
+    const restored=await run({regression_registry_id:r2.id});assert.equal(restored.gate.status,'CLEAR');
+    await assert.rejects(()=>run({regression_registry_id:r2.id,replay_seed:'wrong'}),/scope mismatch/);
+    await assert.rejects(()=>run({regression_registry_id:r2.id,publish:true}),/cannot publish/);
+    await assert.rejects(()=>run({regression_registry_id:'bogus'}),/Invalid/);
+    const replay=await replayRoute({env:runEnv,params:{id:restored.id},request:new Request('https://control.example.test/api/v1/runs/x/replay',{method:'POST',headers:{authorization:'Bearer TEST_CONTROL_TOKEN'}})});
+    assert.equal(replay.status,200);assert.equal((await replay.json()).regression_registry_id,r2.id);
+    const goodReport=await getControlReport(runEnv,restored.id);
+    const missingReport={...goodReport,tests:goodReport.tests.filter(x=>x.id!==r2.entries[0].scenario_id)};
+    assert.equal(applyRegistryGate(restored.gate,r2,restored,missingReport).status,'REVIEW');
+    const duplicate={...goodReport,tests:[...goodReport.tests,goodReport.tests[0]]};
+    assert.equal(applyRegistryGate(restored.gate,r2,restored,duplicate).status,'REVIEW');
+    const wrongMutation={...goodReport,tests:goodReport.tests.map(t=>t.id===r2.entries[0].scenario_id?{...t,mutation:{...t.mutation,variant:t.mutation.variant+1}}:t)};
+    assert.equal(applyRegistryGate(restored.gate,r2,restored,wrongMutation).status,'REVIEW');
+    const k='control:regression-registry:'+r2.id,stored=records.get(k);
+    records.set(k,JSON.stringify({...JSON.parse(stored),entries:[]}));
+    await assert.rejects(()=>loadRegistry(runEnv,r2.id),/integrity/);
+    records.set(k,stored);
+    removeAtTurn=true;eraseRegistryId=r2.id;
+    const lost=await run({regression_registry_id:r2.id});
+    assert.equal(lost.gate.status,'REVIEW');assert(lost.gate.review_reasons.includes('regression_registry_unavailable'));
+    removeAtTurn=false;records.set(k,stored);
+  });
+
 });
