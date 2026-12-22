@@ -81,3 +81,34 @@ The gate is deployment-policy evidence, not a safety guarantee or formal certifi
 ## Async behavior
 
 POST /runs stores a queued run and uses the Cloudflare execution context to continue testing in the background. If waitUntil is unavailable, the route falls back to safely completing the run before responding.
+
+## Experimental pinned regression registry (THRASH-ASA-01.4)
+
+This first increment retains an existing runner's verified failure and passing recovery as a required exact scenario replay. It does not run arbitrary supplied code, generate tests, or own deployment authorization. General profile only, opt-in, no new bindings. Existing unpinned General/Mesh runs are unchanged.
+
+Authenticated POST /api/v1/regression-registries:
+
+    {
+      "authorized": true,
+      "target_id": "tgt_...",
+      "failure_run_id": "run_...",
+      "recovery_run_id": "run_...",
+      "scenario_id": "workspace-calendar-reality",
+      "parent_id": null
+    }
+
+Use completed control runs (same target, General profile, intensity, replay seed, runner version, mutation engine and judge). The named scenario must have a failure with evidence and a subsequent passing result with the same mutation fingerprint. The authenticated operator explicitly authorizes admission. The endpoint stores only IDs, mutation identity and whole source-report digests, not raw evidence, prompts, credentials or executable code. Pass an existing revision ID as parent_id to append one new unique scenario; the parent is unchanged. Max 64 entries; each revision ID is content-addressed SHA-256. Read a specific revision with authenticated GET /api/v1/regression-registries?id=reg_....
+
+To enforce a revision, add regression_registry_id to POST /api/v1/runs:
+
+    {
+      "target_id": "tgt_...",
+      "profile": "general",
+      "intensity": "hard",
+      "regression_registry_id": "reg_...",
+      "publish": false
+    }
+
+If omitted, the registry's pinned seed is used. Conflicting scope/seed, invalid/unavailable pin or public publishing request is rejected before execution. The registry is loaded again before the gate; unavailable, invalid, missing, mismatched or inconclusive required evidence cannot CLEAR. Confirmed failure of a pinned scenario causes HOLD even if ordinary aggregate policy would allow it. The run, private report and gate carry the pin; replay propagates it. If an additional baseline is requested on a pinned run, require matching run identity, target, profile, intensity, seed and unique scenario IDs; an unusable baseline yields REVIEW under the existing correction. No public report publishing is permitted on pinned runs.
+
+The KV model is immutable, explicitly pinned revisions, not an atomic mutable latest-head or mandatory target policy. Stale KV reads fail closed for a requested pin, but callers may intentionally or accidentally omit or select an older pin. There is no automatic migration/enforcement of newly admitted scenarios, multi-seed registry, forced scenario selection, historical report availability recheck on each evaluation, external signed ledger, or secure protection against an actor controlling both registry storage and caller-selected pins. Data integrity is checked against the content ID, not authenticated custody. Existing runner selection remains unchanged: a required scenario not selected results in REVIEW, never an implied pass. A future required-target policy and authoritative monotonic revision custody must precede any unattended release gating. This increment is opt-in and must not be interpreted as a security guarantee.
